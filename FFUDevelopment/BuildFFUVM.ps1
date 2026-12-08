@@ -439,7 +439,7 @@ param(
     [ValidateRange(1, 64)]
     [int]$Threads = 5,
     [ValidateSet('Foreground', 'High', 'Normal', 'Low')]
-    [string]$BitsPriority = 'Normal',
+    [string]$BitsPriority = 'Foreground',
     [Parameter(Mandatory = $false)]
     [ValidateSet(10, 11, 2016, 2019, 2021, 2022, 2024, 2025)]
     [int]$WindowsRelease = 11,
@@ -6693,11 +6693,10 @@ function New-FFU {
         }
     }
 
-    #Without this 120 second sleep, we sometimes see an error when mounting the FFU due to a file handle lock. Needed for both driver and optimize steps.
-    
+    # Poll for exclusive FFU file access (2 consecutive clean checks) instead of a blind 120s sleep
     If ($InstallDrivers -or $Optimize) {
-        WriteLog 'Sleeping 2 minutes to prevent file handle lock'
-        Start-Sleep 120
+        WriteLog "Waiting for file handles on '$FFUFile' to release before post-processing..."
+        $null = Wait-FFUFileUnlocked -Path $FFUFile -TimeoutSeconds 120 -PollIntervalSeconds 2 -RequiredConsecutiveSuccesses 2
     }
 
     #Add drivers
@@ -7325,9 +7324,9 @@ Function New-DeploymentUSB {
         $DeployPartitionDriveLetter = "$($DeployPartition.DriveLetter):\"
         WriteLog "Disk $DiskNumber partitioned. Boot: $BootPartitionDriveLetter, Deploy: $DeployPartitionDriveLetter"
 
-        # Copy WinPE files
+        # Copy WinPE files (multi-threaded buffered copy for many small files)
         WriteLog "Copying WinPE files from $($using:ISOMountPoint) to $BootPartitionDriveLetter"
-        robocopy $using:ISOMountPoint $BootPartitionDriveLetter /E /COPYALL /R:5 /W:5 /J /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+        robocopy $using:ISOMountPoint $BootPartitionDriveLetter /E /COPYALL /MT:8 /R:5 /W:5 /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
 
         # Copy other files
         if ($using:CopyFFU.IsPresent -and $null -ne $using:SelectedFFUFile) {
@@ -7346,13 +7345,13 @@ Function New-DeploymentUSB {
         if ($using:CopyDrivers) {
             $DriversPathOnUSB = Join-Path $DeployPartitionDriveLetter "Drivers"
             WriteLog "Copying drivers to $DriversPathOnUSB"
-            robocopy $using:DriversFolder $DriversPathOnUSB /E /COPYALL /R:5 /W:5 /J /XF .gitkeep /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+            robocopy $using:DriversFolder $DriversPathOnUSB /E /COPYALL /MT:8 /R:5 /W:5 /XF .gitkeep /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
         }
 
         if ($using:CopyPPKG) {
             $PPKGPathOnUSB = Join-Path $DeployPartitionDriveLetter "PPKG"
             WriteLog "Copying PPKGs to $PPKGPathOnUSB"
-            robocopy $using:PPKGFolder $PPKGPathOnUSB /E /COPYALL /R:5 /W:5 /J /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+            robocopy $using:PPKGFolder $PPKGPathOnUSB /E /COPYALL /MT:8 /R:5 /W:5 /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
         }
 
         if ($using:CopyUnattend) {
@@ -7380,7 +7379,7 @@ Function New-DeploymentUSB {
         if ($using:CopyAutopilot) {
             $AutopilotPathOnUSB = Join-Path $DeployPartitionDriveLetter "Autopilot"
             WriteLog "Copying Autopilot files to $AutopilotPathOnUSB"
-            robocopy $using:AutopilotFolder $AutopilotPathOnUSB /E /COPYALL /R:5 /W:5 /J /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
+            robocopy $using:AutopilotFolder $AutopilotPathOnUSB /E /COPYALL /MT:8 /R:5 /W:5 /NFL /NDL /NJH /NJS /nc /ns /np | Out-Null
         }
 
         # Rename volumes
@@ -9488,11 +9487,15 @@ if ($InstallApps) {
                 }
 
                 # Create Update-Defender.ps1 (always regenerate so cached binaries still get a current script)
-                # Add 30 second delay to allow for Windows Security Platform to install
-                # I suspect this is related to AppxSVC not being immediately ready when booting to audit mode
-                # Long-term solution would be the check for AppxSVC being started, but for now the 30 second sleep seems to work consistently
+                # Wait for AppxSVC to reach Running (up to 30s) before installing Windows Security Platform
                 $defenderScriptLines = [System.Collections.Generic.List[string]]::new()
-                $defenderScriptLines.Add('Start-Sleep -Seconds 30')
+                $defenderScriptLines.Add('$appxDeadline = (Get-Date).AddSeconds(30)')
+                $defenderScriptLines.Add('while ((Get-Date) -lt $appxDeadline) {')
+                $defenderScriptLines.Add("    `$appxSvc = Get-Service -Name 'AppxSVC' -ErrorAction SilentlyContinue")
+                $defenderScriptLines.Add("    if (`$null -ne `$appxSvc -and `$appxSvc.Status -eq 'Running') { break }")
+                $defenderScriptLines.Add('    Start-Sleep -Seconds 1')
+                $defenderScriptLines.Add('}')
+                $defenderScriptLines.Add('Start-Sleep -Seconds 2')
                 foreach ($defenderExe in $defenderDownloadedFiles) {
                     $escapedDefenderExe = $defenderExe -replace "'", "''"
                     $defenderScriptLines.Add("`$defenderExePath = Join-Path -Path `$env:FFUAppsRoot -ChildPath 'Defender\$escapedDefenderExe'")
