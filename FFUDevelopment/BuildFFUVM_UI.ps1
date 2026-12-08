@@ -21,7 +21,8 @@
 [System.STAThread()]
 param(
     [ValidateSet('Simple', 'Demoscene', 'None')]
-    [string]$SplashStyle = 'Simple'
+    [string]$SplashStyle = 'Simple',
+    [switch]$SoftwareRender
 )
 
 # Check PowerShell Version
@@ -96,6 +97,24 @@ Import-Module "$PSScriptRoot\FFUUI.Core" -Force
 # Set the log path 
 Set-CommonCoreLogPath -Path $script:uiState.LogFilePath
 
+# Fail fast when launched from MSIX/Store PowerShell (known to cause white-screen UI hangs and DISM 0x80040154 failures)
+$msixHostCheck = Test-FFUUnsupportedMsixPowerShell
+if ($msixHostCheck.IsMsix) {
+    WriteLog "Blocked launch from MSIX/Store PowerShell: $($msixHostCheck.PSHome)"
+    try {
+        Add-Type -AssemblyName System.Windows.Forms -ErrorAction SilentlyContinue
+        [void][System.Windows.Forms.MessageBox]::Show(
+            $msixHostCheck.Message,
+            'Unsupported PowerShell Edition',
+            [System.Windows.Forms.MessageBoxButtons]::OK,
+            [System.Windows.Forms.MessageBoxIcon]::Error
+        )
+    }
+    catch {}
+    Write-Error $msixHostCheck.Message
+    exit 1
+}
+
 # Setting long path support - this prevents issues where some applications have deep directory structures
 # and driver extraction fails due to long paths.
 $script:uiState.Flags.originalLongPathsValue = $null # Store original value
@@ -129,6 +148,12 @@ if (Test-Path -Path $script:uiState.LogFilePath) {
 Add-Type -AssemblyName WindowsBase
 Add-Type -AssemblyName PresentationCore, PresentationFramework
 Add-Type -AssemblyName System.Windows.Forms
+
+# Optional software rendering fallback for headless build hosts without an active GPU/display adapter
+if ($SoftwareRender -or $env:FFU_UI_SOFTWARE_RENDER -eq '1') {
+    [System.Windows.Media.RenderOptions]::ProcessRenderMode = [System.Windows.Interop.RenderMode]::SoftwareOnly
+    WriteLog 'Enabled WPF software rendering mode (-SoftwareRender).'
+}
 
 # Load XAML
 if ($null -ne $script:splashHandle) {
